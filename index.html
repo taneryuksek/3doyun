@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ev İçi 3D Oyun Prototipi (Three.js + GLB)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      overflow: hidden;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: #1e242b;
+      color: #fff;
+    }
+    #canvas-container { width: 100vw; height: 100vh; }
+
+    .hud-panel {
+      position: fixed;
+      background: rgba(18, 24, 32, 0.78);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 12px;
+      padding: 12px 14px;
+      font-size: 13px;
+      line-height: 1.45;
+      z-index: 10;
+    }
+    #info-panel { top: 14px; left: 14px; max-width: 280px; }
+    #info-panel h1 { font-size: 15px; margin-bottom: 6px; color: #ffd166; }
+    #status-line { margin-top: 8px; font-weight: 600; color: #90e0ef; }
+
+    #controls-panel { top: 14px; right: 14px; display: flex; flex-direction: column; gap: 8px; min-width: 210px; }
+    .btn {
+      background: #2b6cb0;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s;
+      text-align: center;
+    }
+    .btn:hover { background: #3182ce; }
+    .btn.active { background: #e09f3e; color: #111; }
+    .btn-row { display: flex; gap: 6px; }
+    .btn-row .btn { flex: 1; padding: 6px 8px; font-size: 12px; }
+    #glb-input { display: none; }
+    #model-note { font-size: 11px; color: #cbd5e1; }
+
+    #score-badge {
+      position: fixed;
+      bottom: 16px;
+      left: 16px;
+      background: rgba(18, 24, 32, 0.82);
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      border-radius: 999px;
+      padding: 8px 16px;
+      font-size: 14px;
+      font-weight: 700;
+      color: #ffd166;
+      z-index: 10;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="canvas-container"></div>
+
+  <div id="info-panel" class="hud-panel">
+    <h1>Ev İçi 3D Keşif Prototipi</h1>
+    <div><b>WASD / Oklar:</b> Hareket</div>
+    <div><b>1:</b> Emekle &nbsp; <b>2:</b> Yürü &nbsp; <b>3:</b> Oyna</div>
+    <div><b>E / Boşluk:</b> Oyuncakla oyna & topla</div>
+    <div id="status-line">Mod: Emekleme | Model: Yer tutucu</div>
+  </div>
+
+  <div id="controls-panel" class="hud-panel">
+    <label for="glb-input" class="btn">GLB Model Yükle (.glb)</label>
+    <input type="file" id="glb-input" accept=".glb,.gltf" />
+    <div class="btn-row">
+      <button class="btn active" data-mode="crawl">Emekle</button>
+      <button class="btn" data-mode="walk">Yürü</button>
+      <button class="btn" data-mode="play">Oyna</button>
+    </div>
+    <div id="model-note">İpucu: Kendi GLB modelini yüklediğinde ölçek otomatik ayarlanır.</div>
+  </div>
+
+  <div id="score-badge">Toplanan Oyuncak: <span id="score">0</span> / <span id="total-toys">0</span></div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+    // --- SAHNE, KAMERA, RENDERER ---
+    const container = document.getElementById('canvas-container');
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0xf4efe6);
+    scene.fog = new THREE.Fog(0xf4efe6, 18, 36);
+
+    const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 100);
+    camera.position.set(0, 6.5, 9.5);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    container.appendChild(renderer.domElement);
+
+    // --- IŞIKLAR ---
+    const hemiLight = new THREE.HemisphereLight(0xffffff, 0xe8d9c5, 0.85);
+    scene.add(hemiLight);
+
+    const dirLight = new THREE.DirectionalLight(0xfff6e5, 1.15);
+    dirLight.position.set(6, 12, 7);
+    dirLight.castShadow = true;
+    dirLight.shadow.mapSize.set(2048, 2048);
+    dirLight.shadow.camera.near = 1;
+    dirLight.shadow.camera.far = 30;
+    const d = 10;
+    dirLight.shadow.camera.left = -d;
+    dirLight.shadow.camera.right = d;
+    dirLight.shadow.camera.top = d;
+    dirLight.shadow.camera.bottom = -d;
+    scene.add(dirLight);
+
+    // --- EV İÇİ ORTAMI ---
+    const ROOM_HALF = 7.5;
+    const floor = new THREE.Mesh(
+      new THREE.PlaneGeometry(ROOM_HALF * 2, ROOM_HALF * 2),
+      new THREE.MeshStandardMaterial({ color: 0xc99f72, roughness: 0.78 })
+    );
+    floor.rotation.x = -Math.PI / 2;
+    floor.receiveShadow = true;
+    scene.add(floor);
+
+    // Halı
+    const rug = new THREE.Mesh(
+      new THREE.PlaneGeometry(6.5, 4.8),
+      new THREE.MeshStandardMaterial({ color: 0x8fb3a8, roughness: 0.95 })
+    );
+    rug.rotation.x = -Math.PI / 2;
+    rug.position.set(0, 0.01, 0.4);
+    rug.receiveShadow = true;
+    scene.add(rug);
+
+    // Duvarlar
+    const wallMat = new THREE.MeshStandardMaterial({ color: 0xf7f1e7, roughness: 0.9 });
+    const createWall = (w, h, x, y, z, rotY = 0) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, 0.3), wallMat);
+      m.position.set(x, y, z);
+      m.rotation.y = rotY;
+      m.receiveShadow = true;
+      scene.add(m);
+    };
+    createWall(ROOM_HALF * 2, 3.2, 0, 1.6, -ROOM_HALF);
+    createWall(ROOM_HALF * 2, 3.2, -ROOM_HALF, 1.6, 0, Math.PI / 2);
+    createWall(ROOM_HALF * 2, 3.2, ROOM_HALF, 1.6, 0, Math.PI / 2);
+
+    // --- ENGELLER (ÇARPISMA KUTULARI) ---
+    const obstacles = [];
+    const addObstacle = (w, h, d, x, z, color, label = '') => {
+      const mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(w, h, d),
+        new THREE.MeshStandardMaterial({ color, roughness: 0.72 })
+      );
+      mesh.position.set(x, h / 2, z);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      scene.add(mesh);
+      obstacles.push({ mesh, x, z, hw: w / 2, hd: d / 2, label });
+      return mesh;
+    };
+
+    // Koltuk
+    addObstacle(4.2, 0.75, 1.4, 0, -5.2, 0x457b9d, 'Koltuk');
+    // Sehpa
+    addObstacle(2.0, 0.45, 1.1, -2.5, -1.8, 0x8d6e63, 'Sehpa');
+    // Minderler / Yumuşak engeller
+    addObstacle(0.95, 0.32, 0.95, 1.6, -0.8, 0xe76f51, 'Minder');
+    addObstacle(0.95, 0.32, 0.95, 2.5, 1.2, 0xf4a261, 'Minder');
+    addObstacle(1.1, 0.55, 0.8, -3.2, 2.4, 0x6d597a, 'Oyuncak Sepeti');
+    addObstacle(1.6, 0.65, 1.0, 4.8, -3.2, 0x52796f, 'Puf');
+
+    // --- TOPLANABİLİR OYUNCAKLAR ---
+    const toys = [];
+    const toyColors = [0xff595e, 0xffca3a, 0x8ac926, 0x1982c4, 0x6a4c93];
+    const toyPositions = [
+      [-1.0, -3.3], [3.6, -1.5], [-4.5, 0.6], [0.8, 3.8], [4.2, 3.6]
+    ];
+    toyPositions.forEach(([x, z], i) => {
+      const mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(0.42, 0.42, 0.42),
+        new THREE.MeshStandardMaterial({ color: toyColors[i % toyColors.length], roughness: 0.4 })
+      );
+      mesh.position.set(x, 0.28, z);
+      mesh.castShadow = true;
+      scene.add(mesh);
+      toys.push({ mesh, collected: false, baseY: 0.28, phase: i * 1.2 });
+    });
+    document.getElementById('total-toys').textContent = toys.length;
+
+    // --- KARAKTER SİSTEMİ ---
+    const playerRoot = new THREE.Group();
+    playerRoot.position.set(0, 0, 2.5);
+    scene.add(playerRoot);
+
+    let customModel = null;
+    let mixer = null;
+    let actions = {};
+    let currentAction = null;
+    let activeModelName = 'Yer tutucu';
+
+    // Yer tutucu (eklemli) sevimli bebek/çocuk karakteri
+    const placeholder = new THREE.Group();
+    const skinMat = new THREE.MeshStandardMaterial({ color: 0xf1c27d });
+    const shirtMat = new THREE.MeshStandardMaterial({ color: 0x3a86ff });
+    const pantsMat = new THREE.MeshStandardMaterial({ color: 0x264653 });
+
+    const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.24, 0.34, 8, 16), shirtMat);
+    body.position.y = 0.55;
+    body.castShadow = true;
+    placeholder.add(body);
+
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.22, 16, 16), skinMat);
+    head.position.y = 0.98;
+    head.castShadow = true;
+    placeholder.add(head);
+
+    const eyeGeo = new THREE.SphereGeometry(0.03, 8, 8);
+    const eyeMat = new THREE.MeshBasicMaterial({ color: 0x111111 });
+    const leftEye = new THREE.Mesh(eyeGeo, eyeMat);
+    leftEye.position.set(-0.075, 1.0, 0.19);
+    const rightEye = new THREE.Mesh(eyeGeo, eyeMat);
+    rightEye.position.set(0.075, 1.0, 0.19);
+    placeholder.add(leftEye, rightEye);
+
+    const legGeo = new THREE.CapsuleGeometry(0.08, 0.22, 6, 10);
+    const leftLeg = new THREE.Mesh(legGeo, pantsMat);
+    leftLeg.position.set(-0.11, 0.22, 0);
+    leftLeg.castShadow = true;
+    const rightLeg = new THREE.Mesh(legGeo, pantsMat);
+    rightLeg.position.set(0.11, 0.22, 0);
+    rightLeg.castShadow = true;
+    placeholder.add(leftLeg, rightLeg);
+
+    const armGeo = new THREE.CapsuleGeometry(0.065, 0.2, 6, 10);
+    const leftArm = new THREE.Mesh(armGeo, shirtMat);
+    leftArm.position.set(-0.31, 0.6, 0);
+    leftArm.castShadow = true;
+    const rightArm = new THREE.Mesh(armGeo, shirtMat);
+    rightArm.position.set(0.31, 0.6, 0);
+    rightArm.castShadow = true;
+    placeholder.add(leftArm, rightArm);
+
+    playerRoot.add(placeholder);
+
+    // --- DURUM VE MODLAR ---
+    let mode = 'crawl'; // 'crawl' | 'walk' | 'play'
+    let score = 0;
+    const statusLine = document.getElementById('status-line');
+    const modeLabels = { crawl: 'Emekleme', walk: 'Yürüme', play: 'Oynama' };
+
+    const updateHUD = () => {
+      statusLine.textContent = `Mod: ${modeLabels[mode]} | Model: ${activeModelName}`;
+      document.querySelectorAll('[data-mode]').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.mode === mode);
+      });
+    };
+
+    const playGLBClipForMode = (targetMode) => {
+      if (!mixer || !Object.keys(actions).length) return;
+      const desired = actions[targetMode] || actions.idle || Object.values(actions)[0];
+      if (desired && desired !== currentAction) {
+        if (currentAction) currentAction.fadeOut(0.2);
+        desired.reset().fadeIn(0.2).play();
+        currentAction = desired;
+      }
+    };
+
+    const setMode = (newMode) => {
+      mode = newMode;
+      playGLBClipForMode(mode);
+      updateHUD();
+    };
+
+    document.querySelectorAll('[data-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => setMode(btn.dataset.mode));
+    });
+
+    // --- GLB YÜKLEME ---
+    const loader = new GLTFLoader();
+    document.getElementById('glb-input').addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+
+      const url = URL.createObjectURL(file);
+      loader.load(
+        url,
+        (gltf) => {
+          if (customModel) playerRoot.remove(customModel);
+          placeholder.visible = false;
+
+          customModel = gltf.scene;
+          customModel.traverse((obj) => {
+            if (obj.isMesh) {
+              obj.castShadow = true;
+              obj.receiveShadow = true;
+            }
+          });
+
+          // Boyutu otomatik normalize et (yaklaşık 1.15m boy)
+          const box = new THREE.Box3().setFromObject(customModel);
+          const size = new THREE.Vector3();
+          box.getSize(size);
+          const scale = size.y > 0.001 ? 1.15 / size.y : 1;
+          customModel.scale.setScalar(scale);
+
+          const scaledBox = new THREE.Box3().setFromObject(customModel);
+          customModel.position.y -= scaledBox.min.y;
+          playerRoot.add(customModel);
+
+          // Animasyon kliplerini eşleştir
+          actions = {};
+          currentAction = null;
+          if (gltf.animations && gltf.animations.length > 0) {
+            mixer = new THREE.AnimationMixer(customModel);
+            gltf.animations.forEach((clip) => {
+              const name = clip.name.toLowerCase();
+              const action = mixer.clipAction(clip);
+              if (name.includes('crawl') || name.includes('emek')) actions.crawl = action;
+              else if (name.includes('walk') || name.includes('yuru') || name.includes('run')) actions.walk = action;
+              else if (name.includes('play') || name.includes('oyna') || name.includes('sit')) actions.play = action;
+              else if (name.includes('idle') || name.includes('bekle')) actions.idle = action;
+            });
+            if (!actions.crawl) actions.crawl = mixer.clipAction(gltf.animations[0]);
+            if (!actions.walk) actions.walk = mixer.clipAction(gltf.animations[Math.min(1, gltf.animations.length - 1)]);
+            if (!actions.play) actions.play = mixer.clipAction(gltf.animations[Math.min(2, gltf.animations.length - 1)]);
+            playGLBClipForMode(mode);
+          } else {
+            mixer = null;
+          }
+
+          activeModelName = file.name.slice(0, 18);
+          document.getElementById('model-note').textContent =
+            `Yüklendi: ${file.name} (${gltf.animations.length} animasyon)`;
+          updateHUD();
+          URL.revokeObjectURL(url);
+        },
+        undefined,
+        () => {
+          document.getElementById('model-note').textContent = 'GLB yüklenemedi. Geçerli bir .glb/.gltf seçin.';
+          URL.revokeObjectURL(url);
+        }
+      );
+    });
+
+    // --- KLAVYE KONTROLLERİ ---
+    const keys = {};
+    window.addEventListener('keydown', (e) => {
+      const k = e.key.toLowerCase();
+      keys[k] = true;
+      if (k === '1') setMode('crawl');
+      if (k === '2') setMode('walk');
+      if (k === '3') setMode('play');
+      if (k === 'e' || e.code === 'Space') {
+        tryInteractWithToy();
+        setMode('play');
+      }
+    });
+    window.addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
+
+    function tryInteractWithToy() {
+      toys.forEach((t) => {
+        if (t.collected) return;
+        const dist = playerRoot.position.distanceTo(t.mesh.position);
+        if (dist < 1.35) {
+          t.collected = true;
+          t.mesh.visible = false;
+          score += 1;
+          document.getElementById('score').textContent = score;
+        }
+      });
+    }
+
+    function collides(x, z, radius = 0.38) {
+      if (Math.abs(x) > ROOM_HALF - 0.55 || Math.abs(z) > ROOM_HALF - 0.55) return true;
+      return obstacles.some((o) =>
+        Math.abs(x - o.x) < o.hw + radius && Math.abs(z - o.z) < o.hd + radius
+      );
+    }
+
+    // --- OYUN DÖNGÜSÜ ---
+    const clock = new THREE.Clock();
+    let animTime = 0;
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+      animTime += dt;
+
+      if (mixer) mixer.update(dt);
+
+      // Hareket girdisi
+      let moveX = 0;
+      let moveZ = 0;
+      if (keys['w'] || keys['arrowup']) moveZ -= 1;
+      if (keys['s'] || keys['arrowdown']) moveZ += 1;
+      if (keys['a'] || keys['arrowleft']) moveX -= 1;
+      if (keys['d'] || keys['arrowright']) moveX += 1;
+
+      const moving = moveX !== 0 || moveZ !== 0;
+      if (moving && mode !== 'play') {
+        const len = Math.hypot(moveX, moveZ);
+        moveX /= len;
+        moveZ /= len;
+        const speed = mode === 'crawl' ? 2.1 : 3.7;
+        const nextX = playerRoot.position.x + moveX * speed * dt;
+        const nextZ = playerRoot.position.z + moveZ * speed * dt;
+
+        if (!collides(nextX, playerRoot.position.z)) playerRoot.position.x = nextX;
+        if (!collides(playerRoot.position.x, nextZ)) playerRoot.position.z = nextZ;
+
+        const targetAngle = Math.atan2(moveX, moveZ);
+        playerRoot.rotation.y = targetAngle;
+      }
+
+      // Yer tutucu prosedürel animasyonları
+      if (!customModel) {
+        if (mode === 'crawl') {
+          placeholder.rotation.x = 0.72;
+          placeholder.position.y = -0.18;
+          const s = moving ? Math.sin(animTime * 9) * 0.55 : 0;
+          leftArm.rotation.x = s; rightArm.rotation.x = -s;
+          leftLeg.rotation.x = -s; rightLeg.rotation.x = s;
+        } else if (mode === 'walk') {
+          placeholder.rotation.x = 0;
+          placeholder.position.y = 0;
+          const s = moving ? Math.sin(animTime * 11) * 0.65 : 0;
+          leftArm.rotation.x = -s; rightArm.rotation.x = s;
+          leftLeg.rotation.x = s; rightLeg.rotation.x = -s;
+        } else {
+          // Oynama modu: oturup kollarla oynama
+          placeholder.rotation.x = 0.1;
+          placeholder.position.y = -0.22;
+          leftArm.rotation.x = -1.0 + Math.sin(animTime * 6) * 0.35;
+          rightArm.rotation.x = -1.0 + Math.cos(animTime * 6) * 0.35;
+          leftLeg.rotation.x = -1.2;
+          rightLeg.rotation.x = -1.2;
+        }
+      }
+
+      // Oyuncakların hafif salınımı & otomatik yakın toplama
+      toys.forEach((t) => {
+        if (t.collected) return;
+        t.mesh.rotation.y += dt * 1.4;
+        t.mesh.position.y = t.baseY + Math.sin(animTime * 2.5 + t.phase) * 0.06;
+        if (playerRoot.position.distanceTo(t.mesh.position) < 0.85) {
+          tryInteractWithToy();
+        }
+      });
+
+      // Yumuşak kamera takibi
+      const desiredCam = new THREE.Vector3(
+        playerRoot.position.x,
+        5.8,
+        playerRoot.position.z + 7.2
+      );
+      camera.position.lerp(desiredCam, 0.08);
+      camera.lookAt(playerRoot.position.x, 0.6, playerRoot.position.z);
+
+      renderer.render(scene, camera);
+    }
+
+    animate();
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>
